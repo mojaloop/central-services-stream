@@ -47,8 +47,8 @@
     "test:integration": "echo 'No integration tests defined'",
     "audit:fix": "npm audit fix",
     "audit:check": "npx audit-ci --config ./audit-ci.jsonc",
-    "dep:check": "npx ncu -e 2",
-    "dep:update": "npx ncu -u",
+    "dep:check": "npx npm-check-updates -e 2",
+    "dep:update": "npx npm-check-updates -u",
     "license:check": "npx @mojaloop/license-scanner-tool .",
     "release": "npx standard-version --no-verify --releaseCommitMessageFormat 'chore(release): {{currentTag}} [skip ci]'",
     "snapshot": "npx standard-version --no-verify --skip.changelog --prerelease snapshot --releaseCommitMessageFormat 'chore(snapshot): {{currentTag}}'"
@@ -61,12 +61,12 @@
     "safe-stable-stringify": "3.0.1"
   },
   "devDependencies": {
-    "@mojaloop/central-services-error-handling": "13.2.1",
-    "@mojaloop/central-services-logger": "12.0.0",
-    "@mojaloop/central-services-metrics": "12.8.9",
+    "@mojaloop/central-services-error-handling": "13.2.2",
+    "@mojaloop/central-services-logger": "12.0.1",
+    "@mojaloop/central-services-metrics": "12.8.10",
     "@mojaloop/license-scanner-tool": "1.1.3",
     "@opentelemetry/auto-instrumentations-node": "0.83.1",
-    "@opentelemetry/sdk-node": "0.301.2",
+    "@opentelemetry/sdk-node": "0.302.0",
     "audit-ci": "7.1.0",
     "npm-check-updates": "23.1.1",
     "nyc": "18.0.0",
@@ -90,7 +90,8 @@
     },
     "tap-out": {
       "trim": "0.0.3"
-    }
+    },
+    "cross-spawn": "7.1.0"
   },
   "allowScripts": {
     "node-rdkafka@3.6.1": true,
