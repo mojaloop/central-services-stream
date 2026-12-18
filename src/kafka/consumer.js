@@ -47,6 +47,7 @@ const Protocol = require('./protocol')
 const getConfig = require('./config')
 
 const otel = require('./otel')
+const Session = require('./session')
 const { parseStats, trackConnectionHealth } = require('./shared')
 const { observeConsumedMessage, createConsumerStatsObserver } = require('../lib/observability')
 
@@ -66,6 +67,8 @@ const CONSUMER_MODES = {
   poll: 1,
   recursive: 2
 }
+
+const FLOW_EMPTY_READ_DELAY_MS = 500
 
 /**
  * ENUMS
@@ -116,7 +119,7 @@ exports.ENUMS = ENUMS
  * @property {boolean} messageAsJSON - Parse processed message from Kafka into a JSON object. Defaults: true
  * @property {boolean} sync - Ensures that messages are processed in order via a single thread. This may impact performance. Defaults: false
  * @property {number} consumeTimeout - Set the default consume timeout (milliseconds) provided to RDKafka c++land. Defaults: 1000
- * @property {number} [consumeLoopTimeoutDelay] - The delay in milliseconds the consume loop waits after a read that returned no message. Only applicable when mode = CONSUMER_MODES.flow. Defaults: node-rdkafka's default (500)
+ * @property {number} [consumeLoopTimeoutDelay] - The delay in milliseconds the consumer waits after a fetch that returned no message. Only applicable when mode = CONSUMER_MODES.flow. Defaults: 500
  * @property {number} [flowMaxQueueSize] - Pause fetching from the assigned partitions once this many messages are waiting to be processed, and resume once half of them have been. Only applicable when mode = CONSUMER_MODES.flow and sync = true. Defaults: unbounded
  * @property {number} healthCheckPollInterval - The time in milliseconds used by isPollHealthy. In poll and recursive modes, the maximum time since the last poll. In flow mode, the maximum time without a processed message while messages are waiting or in progress (with sync=true, set it above the slowest expected handler call). Defaults: 25000
  * @property {boolean} [disableOtelSpanAutoCreation] - Defines if kafka-stream lib should create OTel span automatically. Defaults: false
@@ -274,9 +277,8 @@ class Consumer extends EventEmitter {
     this._eventStatsConnectionHealthy = true
     this._lastPolledTime = Date.now()
     this._lastProgressTime = Date.now()
-    this._flowLoopStopped = false
-    this._flowPaused = false
     this._offsetCommitErrorCount = 0
+    this._session = null
 
     // setup default onReady emit handler
     super.on('ready', (...args) => {
@@ -315,58 +317,55 @@ class Consumer extends EventEmitter {
    * Connects consumer to the Kafka brocker, and sets up the configured processing mode
    * @return {Promise} - Returns a promise: resolved if successful, or rejection if connection failed
    */
-  connect () {
+  async connect () {
     const { logger } = this._config
     logger.silly('Consumer::connect() - start')
 
-    return new Promise((resolve, reject) => {
-      this._consumer = new Kafka.KafkaConsumer(this._config.rdkafkaConf, this._config.topicConf)
-      // A new client has no paused partitions, including when this instance reconnects
-      this._flowPaused = false
+    const client = new Kafka.KafkaConsumer(this._config.rdkafkaConf, this._config.topicConf)
+    const session = new Session(client)
+    this._session = session
+    this._consumer = client
 
-      this._consumer.setDefaultConsumeTimeout(this._config.options.consumeTimeout)
+    const connected = new Promise((resolve, reject) => {
+      client.setDefaultConsumeTimeout(this._config.options.consumeTimeout)
 
-      if (Number.isInteger(this._config.options.consumeLoopTimeoutDelay)) {
-        this._consumer.setDefaultConsumeLoopTimeoutDelay(this._config.options.consumeLoopTimeoutDelay)
-      }
-
-      this._consumer.on('warning', (...args) => {
+      client.on('warning', (...args) => {
         logger.warn('Consumer::onWarning - ', { args })
       })
 
-      this._consumer.on('event.log', log => {
+      client.on('event.log', log => {
         logger.silly('Consumer::onEventLog - ', log.message)
       })
 
-      this._consumer.on('event.error', error => {
+      client.on('event.error', error => {
         logger.error('Consumer::onEventError - ', error)
         super.emit('error', error)
       })
 
-      this._consumer.on('event.throttle', eventData => {
+      client.on('event.throttle', eventData => {
         logger.warn('Consumer::onEventThrottle - ', eventData)
         super.emit('event.throttle', eventData)
       })
 
       if (this._config.rdkafkaConf['statistics.interval.ms'] > 0) {
-        this._statsObserver = createConsumerStatsObserver(this._config.rdkafkaConf['group.id'])
-        this._consumer.on('event.stats', (eventData) => {
+        session.statsObserver = createConsumerStatsObserver(this._config.rdkafkaConf['group.id'])
+        client.on('event.stats', (eventData) => {
           logger.silly('Consumer::onEventStats - ', eventData)
           const stats = parseStats(eventData, logger)
           // Use shared trackConnectionHealth to update health status
           this._eventStatsConnectionHealthy = trackConnectionHealth(stats, logger)
-          this._statsObserver.observe(stats)
+          session.statsObserver.observe(stats)
           super.emit('event.stats', eventData)
         })
       }
 
-      this._consumer.on('error', error => {
+      client.on('error', error => {
         logger.error('Consumer::onError: ', error)
         super.emit('error', error)
       })
 
       if (this._config.rdkafkaConf.offset_commit_cb) {
-        this._consumer.on('offset.commit', (err, topicPartitions) => {
+        client.on('offset.commit', (err, topicPartitions) => {
           if (err) {
             this._offsetCommitErrorCount++
             logger.error('Consumer::onOffsetCommit - offset commit failed - ', { err, topicPartitions })
@@ -375,18 +374,19 @@ class Consumer extends EventEmitter {
         })
       }
 
-      this._consumer.on('partition.eof', eof => {
+      client.on('partition.eof', eof => {
         logger.debug('Consumer::onPartitionEof - ', { eof })
         super.emit('partition.eof', eof)
       })
 
-      this._consumer.on('disconnected', (...metrics) => {
+      client.on('disconnected', (...metrics) => {
         logger.warn('Consumer::onDisconnected - ', { metrics })
         super.emit('disconnected', metrics)
       })
 
-      this._consumer.on('ready', args => {
+      client.on('ready', args => {
         logger.verbose(`Consumer::onReady - node-rdkafka v${Kafka.librdkafkaVersion} ready - `, { args })
+        if (session.stopping) return reject(new Error('Consumer was disconnected while it was connecting'))
         this.subscribe()
         const readyResponse = {
           ...args,
@@ -399,7 +399,7 @@ class Consumer extends EventEmitter {
       })
 
       logger.silly('Consumer::connect() - connecting...')
-      this._consumer.connect(null, (error, metadata) => {
+      client.connect(null, (error, metadata) => {
         if (error) {
           logger.warn('Consumer::connect() - error: ', error)
           super.emit('error', error)
@@ -408,6 +408,8 @@ class Consumer extends EventEmitter {
         logger.verbose('Consumer::connect() - connected')
       })
     })
+    session.connected = connected.catch(() => {})
+    return connected
   }
 
   /**
@@ -460,23 +462,40 @@ class Consumer extends EventEmitter {
   /**
    * Disconnect consumer
    *
-   * Disconnects consumer from the Kafka broker
+   * Stops fetching, finishes every message already fetched, then disconnects from the
+   * Kafka broker, which commits the processed offsets and leaves the consumer group.
+   * The callback runs once the work is finished and the client is disconnected; a second
+   * call waits for the same stop.
    */
   disconnect (cb = () => {}) {
-    const { logger } = this._config
-    logger.silly('Consumer::disconnect() - start')
-    if (this._pollInterval) {
-      clearInterval(this._pollInterval)
+    const session = this._session
+    if (!session) {
+      setImmediate(cb, null)
+      return
     }
-    this._status.running = false
-    // The pause goes with the client; without this, tasks still finishing in the sync queue
-    // would try to resume a disconnected client and emit an error each time
-    this._flowPaused = false
-    this._consumer.disconnect(cb)
-    this._consumer.removeAllListeners()
+    if (!session.stopping) {
+      session.stopping = true
+      session.stopped = this._stop(session)
+    }
+    session.stopped.then(metrics => cb(null, metrics), cb)
+  }
+
+  async _stop (session) {
+    const { logger } = this._config
+    const { client } = session
+    logger.silly('Consumer::disconnect() - start')
+    session.pollIntervals.forEach(clearInterval)
+    if (session === this._session) this._status.running = false
+    await session.connected
+    const isConnected = client.isConnected()
+    if (isConnected) this._pause(session)
+    await session.idle()
+    const metrics = isConnected && await new Promise((resolve, reject) => client.disconnect((err, metrics) => err ? reject(err) : resolve(metrics)))
+    client.removeAllListeners()
     // Drop this consumer's lag/assignment series so they don't report stale values after it stops
-    if (this._statsObserver) this._statsObserver.clear()
+    session.statsObserver?.clear()
     logger.silly('Consumer::disconnect() - end')
+    return metrics
   }
 
   /**
@@ -540,23 +559,24 @@ class Consumer extends EventEmitter {
     const { logger } = this._config
     logger.silly('Consumer::consume() - start')
 
-    if (!workDoneCb || typeof workDoneCb !== 'function') {
-      workDoneCb = async () => {}
-    }
+    const session = this._session
+    if (!session) throw new Error('You must call and await .connect() before consuming messages.')
+    if (session.stopping) return
+
+    const handler = typeof workDoneCb === 'function' ? workDoneCb : () => {}
+    workDoneCb = async (...args) => handler(...args)
 
     // Any mode other than poll or recursive runs the flow consumer (see the switch below)
     this._activeMode = [CONSUMER_MODES.poll, CONSUMER_MODES.recursive].includes(this._config.options.mode)
       ? this._config.options.mode
       : CONSUMER_MODES.flow
-    // A new consume loop and sync queue start here, so clear any state from a previous
-    // loop on this instance (e.g. one stopped by an error before a reconnect)
-    this._flowLoopStopped = false
     this._lastProgressTime = Date.now()
 
     // setup queues to ensure sync processing of messages if options.sync is true
+    let queue
     if (this._config.options.sync) {
-      this._syncQueue = async.queue((task, callbackDone) => {
-        logger.silly(`Consumer::consume()::syncQueue.queue[${this._syncQueue?.length()}] - Sync Process - `, { task })
+      queue = async.queue((task, callbackDone) => {
+        logger.silly(`Consumer::consume()::syncQueue.queue[${queue.length()}] - Sync Process - `, { task })
         const payload = this._activeMode === CONSUMER_MODES.flow
           ? task.message
           : task.messages
@@ -565,16 +585,15 @@ class Consumer extends EventEmitter {
         // interval closes against the producer's timestamp.
         this._observeTransit(payload, task.fetchedAt)
 
-        const workProcessing = () => Promise.resolve(workDoneCb(task.error, payload))
+        const workProcessing = () => workDoneCb(task.error, payload)
           .then((result) => {
-            this._onSyncTaskDone()
+            this._onSyncTaskDone(session)
             callbackDone(task.error, result) // this marks the completion of the processing by the worker
-          })
-          .catch((err) => {
-            logger.error(`Consumer::consume()::syncQueue.queue[${this._syncQueue?.length()}] - workDoneCb - error: `, err)
-            super.emit('error', err)
-            this._onSyncTaskDone()
+          }, (err) => {
+            logger.error(`Consumer::consume()::syncQueue.queue[${queue.length()}] - workDoneCb - error: `, err)
+            this._onSyncTaskDone(session)
             callbackDone(err)
+            super.emit('error', err)
           })
 
         const skipOtelSpan = this._config.options.disableOtelSpanAutoCreation || (payload.length > 1)
@@ -588,21 +607,23 @@ class Consumer extends EventEmitter {
       }, this._config.options.syncConcurrency)
 
       // a callback function, invoked when queue is empty.
-      this._syncQueue.drain(() => {
+      session.queue = queue
+      queue.drain(() => {
+        if (session.stopping) return
         try {
-          this._consumer.resume(this._topics) // resume listening new messages from the Kafka consumer group
+          session.client.resume(this._topics) // resume listening new messages from the Kafka consumer group
         } catch (err) {
           logger.error('Consumer::syncQueue.drain() - error resuming consumer: ', err)
           super.emit('error', err)
         }
-        if (this._flowPaused) this._resumeFlow()
+        if (session.paused) this._resume(session)
       })
     }
 
     switch (this._config.options.mode) {
       case CONSUMER_MODES.poll:
         if (this._config.options.batchSize && typeof this._config.options.batchSize === 'number') {
-          this._consumePoller(this._config.options.pollFrequency, this._config.options.batchSize, workDoneCb)
+          this._consumePoller(session, queue, this._config.options.pollFrequency, this._config.options.batchSize, workDoneCb)
         } else {
           // throw error
           throw new Error('batchSize option is not valid - Select an integer greater then 0')
@@ -610,29 +631,14 @@ class Consumer extends EventEmitter {
         break
       case CONSUMER_MODES.recursive:
         if (this._config.options.batchSize && typeof this._config.options.batchSize === 'number') {
-          super.on('recursive', (error) => {
-            logger.silly('Consumer::consume() - onRecursive - start')
-            if (error) {
-              logger.error('Consumer::consume() - onRecursive - error: ', error)
-            }
-            if (this._status.running) {
-              this._consumeRecursive(this._config.options.recursiveTimeout, this._config.options.batchSize, workDoneCb)
-            } else {
-              logger.debug(`Consumer::consume() - onRecursive - status.running=${this._status.running}`)
-            }
-            logger.silly('Consumer::consume() - onRecursive - end')
-          })
-          this._consumeRecursive(this._config.options.recursiveTimeout, this._config.options.batchSize, workDoneCb)
+          this._consumeRecursive(session, queue, this._config.options.recursiveTimeout, this._config.options.batchSize, workDoneCb)
         } else {
           // throw error
           throw new Error('batchSize option is not valid - Select an integer greater then 0')
         }
         break
-      case CONSUMER_MODES.flow:
-        this._consumeFlow(workDoneCb)
-        break
       default:
-        this._consumeFlow(workDoneCb)
+        this._consumeFlow(session, queue, workDoneCb)
     }
     logger.verbose('Consumer::consume() - end')
   }
@@ -652,11 +658,14 @@ class Consumer extends EventEmitter {
    * @param {number} batchSize - The batch size to be requested by the Kafka consumer. Defaults: 1
    * @param {Consumer~workDoneCb} workDoneCb - Callback function to process the consumed message
    */
-  _consumePoller (pollFrequency = 10, batchSize, workDoneCb) {
+  _consumePoller (session, queue, pollFrequency = 10, batchSize, workDoneCb) {
     const { logger } = this._config
-    this._pollInterval = setInterval(() => {
-      // if (this._status.running) {
-      this._consumer.consume(batchSize, (error, messages) => {
+    let fetching = false
+    session.pollIntervals.push(setInterval(() => {
+      if (fetching || queue?.length() > 0) return
+      fetching = true
+      session.fetch(batchSize, (error, messages) => {
+        fetching = false
         this._updateLastPolledTime()
         const fetchedAt = Date.now()
         if (error || !messages.length) {
@@ -681,7 +690,7 @@ class Consumer extends EventEmitter {
           }
 
           if (this._config.options.sync) {
-            this._syncQueue.push({ error, messages, fetchedAt }, function (err) {
+            session.enqueue(queue, { error, messages, fetchedAt }, function (err) {
               if (err) {
                 logger.error('Consumer::_consumePoller()::syncQueue.push - error: ', err)
               }
@@ -689,20 +698,19 @@ class Consumer extends EventEmitter {
           } else {
             this._observeTransit(messages, fetchedAt)
             // todo: think how to start tracing span here (each message in the batch should have its own span?)
-            Promise.resolve(workDoneCb(error, messages))
+            session.track(() => workDoneCb(error, messages)
               .then((response) => {
                 logger.debug('Consumer::_consumePoller() - non-sync wokDoneCb response - ', response)
               })
               .catch((err) => {
                 logger.error('Consumer::_consumePoller() - non-sync wokDoneCb response - ', err)
                 super.emit('error', err)
-              })
+              }))
             super.emit('batch', messages)
           }
         }
       })
-      // }
-    }, pollFrequency)
+    }, pollFrequency))
   }
 
   /**
@@ -724,24 +732,26 @@ class Consumer extends EventEmitter {
    * @param {number} recursiveTimeout - The timeout in milliseconds for the recursive processing method should timeout. Only applicable when mode = CONSUMER_MODES.recursive. Defaults: 100
    * @param {number} batchSize - The batch size to be requested by the Kafka consumer. Defaults: 1
    * @param {Consumer~workDoneCb} workDoneCb - Callback function to process the consumed message
-   * @returns {boolean} - true when successful
    */
-  _consumeRecursive (recursiveTimeout = 100, batchSize, workDoneCb) {
+  _consumeRecursive (session, queue, recursiveTimeout = 100, batchSize, workDoneCb) {
     const { logger } = this._config
-    this._consumer.consume(batchSize, (error, messages) => {
+    const next = (error, messages) => {
+      super.emit('recursive', error, messages)
+      if (error) {
+        logger.error('Consumer::consume() - onRecursive - error: ', error)
+      }
+      if (!session.stopping) {
+        this._consumeRecursive(session, queue, recursiveTimeout, batchSize, workDoneCb)
+      }
+    }
+    session.fetch(batchSize, (error, messages) => {
       this._updateLastPolledTime()
       const fetchedAt = Date.now()
       if (error || !messages.length) {
         if (error) {
           super.emit('error', error)
         }
-        if (this._status.running) {
-          return setTimeout(() => {
-            super.emit('recursive', error, messages)
-          }, recursiveTimeout)
-        } else {
-          return false
-        }
+        if (!session.stopping) setTimeout(next, recursiveTimeout, error, messages)
       } else {
         // lets transform the messages into the desired format
         messages.forEach(msg => {
@@ -759,24 +769,24 @@ class Consumer extends EventEmitter {
         if (this._config.options.sync) {
           // lets process the messages in batches
           if (!this._config.options.syncSingleMessage) {
-            this._syncQueue.push({ error, messages, fetchedAt }, (error, result) => {
+            session.enqueue(queue, { error, messages, fetchedAt }, (error, result) => {
               if (error) {
                 logger.error('Consumer::_consumerRecursive()::syncQueue.Batch.push - error: ', error)
               }
               logger.debug('Consumer::_consumerRecursive()::syncQueue.Batch.push - result: ', result)
-              super.emit('recursive', error, messages)
+              next(error, messages)
             })
           } else {
             // lets process each message individually
             for (const [index, msg] of messages.entries()) {
-              this._syncQueue.push({ error, messages: msg, fetchedAt }, (error, result) => {
+              session.enqueue(queue, { error, messages: msg, fetchedAt }, (error, result) => {
                 if (error) {
                   logger.error('Consumer::_consumerRecursive()::syncQueue.Single.push - error: ', error)
                 }
                 logger.debug('Consumer::_consumerRecursive()::syncQueue.Single.push - result: ', result)
                 // lets only emit the recursive event once we have processed all the messages
                 if (index === messages.length - 1) {
-                  super.emit('recursive', error, messages)
+                  next(error, messages)
                 }
               })
             }
@@ -784,18 +794,17 @@ class Consumer extends EventEmitter {
         } else {
           this._observeTransit(messages, fetchedAt)
           // todo: think how to start tracing span here (each message in the batch should have its own span?)
-          Promise.resolve(workDoneCb(error, messages))
+          session.track(() => workDoneCb(error, messages)
             .then((response) => {
               logger.debug('Consumer::_consumerRecursive() - non-sync wokDoneCb response - ', response)
-              super.emit('recursive', error, messages)
-            }).catch((err) => {
+              next(error, messages)
+            }, (err) => {
               logger.error('Consumer::_consumerRecursive() - non-sync wokDoneCb response - ', err)
-              super.emit('recursive', error, messages)
+              next(error, messages)
               super.emit('error', err)
-            })
+            }))
         }
         super.emit('batch', messages)
-        return true
       }
     })
   }
@@ -812,24 +821,25 @@ class Consumer extends EventEmitter {
    *
    * @param {Consumer~workDoneCb} workDoneCb - Callback function to process the consumed message
    */
-  _consumeFlow (workDoneCb) {
+  _consumeFlow (session, queue, workDoneCb) {
     const { logger } = this._config
-    const client = this._consumer
-    this._consumer.consume((error, message) => {
+    const { consumeLoopTimeoutDelay, flowMaxQueueSize } = this._config.options
+    const emptyReadDelayMs = Number.isInteger(consumeLoopTimeoutDelay) ? consumeLoopTimeoutDelay : FLOW_EMPTY_READ_DELAY_MS
+    const next = () => {
+      if (!session.stopping) session.fetch(1, onFetched)
+    }
+    const onFetched = (error, messages) => {
       this._updateLastPolledTime()
       const fetchedAt = Date.now()
-      if (error || !message) {
-        if (error && client !== this._consumer) {
-          // A loop on a replaced client can still end with an error (e.g. ERR__STATE when it
-          // read while disconnecting). Don't let it mark the current client's loop as stopped
-          logger.debug('Consumer::_consumerFlow() - ignoring error from a previous client\'s consume loop - ', error)
-        } else if (error) {
-          // node-rdkafka reports an error here only once its consume loop has terminated
-          this._flowLoopStopped = true
-          logger.error('Consumer::_consumerFlow() - consume loop stopped - ', error)
+      session.lastFetchFailed = Boolean(error)
+      if (error || !messages.length) {
+        if (error) {
+          logger.error('Consumer::_consumerFlow() - error: ', error)
           super.emit('error', error)
         }
+        if (!session.stopping) setTimeout(next, emptyReadDelayMs)
       } else {
+        const [message] = messages
         const parsedValue = this._config.options.deserializeFn(message.value, this._config.options)
         message.value = parsedValue
         super.emit('message', message)
@@ -842,30 +852,31 @@ class Consumer extends EventEmitter {
 
         if (this._config.options.sync) {
           // Work arriving at an idle queue starts a new progress window for the health check
-          if (this._syncQueue.idle()) this._lastProgressTime = Date.now()
-          this._syncQueue.push({ error, message, fetchedAt }, function (err) {
+          if (queue.idle()) this._lastProgressTime = Date.now()
+          session.enqueue(queue, { error, message, fetchedAt }, function (err) {
             if (err) { logger.error('Consumer::_consumerFlow()::syncQueue.push - error: ', err) }
           })
-          // Not guarded by _flowPaused: a message arriving at the limit while already paused
+          // Not guarded by session.paused: a message arriving at the limit while already paused
           // means the pause has leaked (e.g. partitions assigned by a rebalance), so pause again
-          const { flowMaxQueueSize } = this._config.options
-          if (flowMaxQueueSize > 0 && this._syncQueue.length() >= flowMaxQueueSize) {
-            this._pauseFlow()
+          if (flowMaxQueueSize > 0 && queue.length() >= flowMaxQueueSize) {
+            this._pause(session)
           }
         } else {
           this._observeTransit(message, fetchedAt)
           // todo: think how to start tracing span here (each message in the batch should have its own span?)
-          Promise.resolve(workDoneCb(error, message))
+          session.track(() => workDoneCb(error, message)
             .then((response) => {
               logger.debug('Consumer::_consumerFlow() - non-sync wokDoneCb response - ', response)
             }).catch((err) => {
               logger.error('Consumer::_consumerFlow() - non-sync wokDoneCb response - ', err)
               super.emit('error', err)
-            })
+            }))
         }
         // super.emit('batch', message) // not applicable in flow mode since its one message at a time
+        next()
       }
-    })
+    }
+    next()
   }
 
   /**
@@ -881,15 +892,17 @@ class Consumer extends EventEmitter {
    * Poll and recursive consumers with sync=true also pass through here; for them
    * the timestamp is unused and the consumer is never paused.
    */
-  _onSyncTaskDone () {
+  _onSyncTaskDone (session) {
     this._lastProgressTime = Date.now()
-    if (this._flowPaused && this._syncQueue.length() <= Math.floor(this._config.options.flowMaxQueueSize / 2)) {
-      this._resumeFlow()
+    if (session.stopping) return
+    if (session.paused && session.queue.length() <= Math.floor(this._config.options.flowMaxQueueSize / 2)) {
+      this._resume(session)
     }
   }
 
   /**
-   * (Internal) Stop fetching from the currently assigned partitions (flow mode, flowMaxQueueSize).
+   * (Internal) Stop fetching from the currently assigned partitions, when flowMaxQueueSize
+   * is reached (flow mode) and when the consumer disconnects.
    *
    * The flow consume loop hands every fetched message straight to the sync queue,
    * which has no size limit of its own. When the handler falls behind — a slow
@@ -911,33 +924,31 @@ class Consumer extends EventEmitter {
    * On failure (e.g. disconnected) the consumer stays in its previous state, and
    * the pause is retried on the next message.
    */
-  _pauseFlow () {
+  _pause (session) {
     const { logger } = this._config
     try {
-      this._consumer.pause(this._consumer.assignments())
-      this._flowPaused = true
-      logger.verbose(`Consumer::_pauseFlow() - paused with ${this._syncQueue.length()} messages queued`)
+      session.pause()
+      logger.verbose(`Consumer::_pause() - paused with ${session.queue?.length() ?? 0} messages queued`)
     } catch (err) {
-      logger.error('Consumer::_pauseFlow() - error pausing consumer: ', err)
+      logger.error('Consumer::_pause() - error pausing consumer: ', err)
       super.emit('error', err)
     }
   }
 
   /**
-   * (Internal) Resume fetching from the currently assigned partitions after _pauseFlow.
+   * (Internal) Resume fetching from the currently assigned partitions after _pause.
    *
    * Called when the backlog falls to half of flowMaxQueueSize, and when the queue drains.
    * On failure (e.g. disconnected) the consumer stays marked paused, so the next
    * finished task or drain tries again.
    */
-  _resumeFlow () {
+  _resume (session) {
     const { logger } = this._config
     try {
-      this._consumer.resume(this._consumer.assignments())
-      this._flowPaused = false
-      logger.verbose(`Consumer::_resumeFlow() - resumed with ${this._syncQueue.length()} messages queued`)
+      session.resume()
+      logger.verbose(`Consumer::_resume() - resumed with ${session.queue.length()} messages queued`)
     } catch (err) {
-      logger.error('Consumer::_resumeFlow() - error resuming consumer: ', err)
+      logger.error('Consumer::_resume() - error resuming consumer: ', err)
       super.emit('error', err)
     }
   }
@@ -1118,9 +1129,7 @@ class Consumer extends EventEmitter {
    * Returns true if the time since last poll has not exceeded healthCheckPollInterval.
    * Uses config.options.healthCheckPollInterval if set, otherwise defaults to 25000 ms.
    *
-   * In flow mode the consume loop only reports to the consumer when a message
-   * arrives, so the time since the last poll measures traffic rather than health.
-   * There it returns false if the consume loop has stopped, or if messages are
+   * In flow mode it returns false if the last fetch failed, or if messages are
    * waiting or in progress and none has completed within healthCheckPollInterval.
    * An idle flow consumer is healthy. With sync=true, a single handler call that
    * runs longer than healthCheckPollInterval also reports unhealthy, so set the
@@ -1131,6 +1140,7 @@ class Consumer extends EventEmitter {
     if (this._activeMode === CONSUMER_MODES.flow) {
       return this._isFlowProgressHealthy()
     }
+    if (this._session?.stopping) return true
     const lastPoll = this.getLastPolledTime()
     if (!lastPoll) return false
     const opts = this._config?.options || {}
@@ -1142,24 +1152,19 @@ class Consumer extends EventEmitter {
   /**
    * (Internal) Flow-mode health check used by isPollHealthy.
    *
-   * The flow consume loop runs in node-rdkafka's native thread and only calls back
-   * when a message arrives; empty reads never reach JavaScript. So the time since
-   * the last poll reflects traffic, and would fail an idle but healthy consumer.
-   * Instead this checks:
-   * 1. the consume loop is still running — node-rdkafka reports an error to the
-   *    flow callback only once its loop has terminated, after which nothing is consumed;
+   * A flow consumer keeps fetching while its handlers work through the queue, so the
+   * time since the last poll says nothing about them. Instead this checks:
+   * 1. the last fetch did not fail; a failed fetch is repeated, and the consumer is
+   *    healthy again once one succeeds;
    * 2. with sync=true, if messages are waiting or in progress, one has completed
    *    within healthCheckPollInterval. Work arriving at an idle queue starts a new
    *    window, so a long idle period does not count against it.
-   * An idle consumer, or one without sync, is healthy while its loop runs.
-   *
-   * The consume loop also exits, without reporting an error, when the client
-   * disconnects. That case is not detected here; isHealthy covers it via isConnected.
+   * An idle consumer, or one without sync, is healthy while its fetches succeed.
    * @returns {boolean}
    */
   _isFlowProgressHealthy () {
-    if (this._flowLoopStopped) return false
-    if (!this._syncQueue || this._syncQueue.idle()) return true
+    if (this._session.lastFetchFailed) return false
+    if (!this._session.queue || this._session.queue.idle()) return true
     return Date.now() - this._lastProgressTime <= this._config.options.healthCheckPollInterval
   }
 

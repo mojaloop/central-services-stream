@@ -108,6 +108,11 @@ Test('Producer', producerTest => {
   let sandbox
   const config = {}
 
+  producerTest.beforeEach(async t => {
+    await Producer.connectAll([])
+    t.end()
+  })
+
   producerTest.test('produceMessage should', produceMessageTest => {
     produceMessageTest.beforeEach(async t => {
       sandbox = Sinon.createSandbox()
@@ -117,6 +122,7 @@ Test('Producer', producerTest => {
       sandbox.stub(KafkaProducer.prototype, 'connect').returns(Promise.resolve())
       sandbox.stub(KafkaProducer.prototype, 'sendMessage').returns(Promise.resolve())
       sandbox.stub(KafkaProducer.prototype, 'disconnect').yields()
+      await Producer.connectAll([])
       t.end()
     })
 
@@ -200,7 +206,7 @@ Test('Producer', producerTest => {
   })
 
   producerTest.test('disconnect should', disconnectTest => {
-    disconnectTest.beforeEach(t => {
+    disconnectTest.beforeEach(async t => {
       sandbox = Sinon.createSandbox()
       sandbox.stub(KafkaProducer.prototype, 'constructor').returns(Promise.resolve())
       sandbox.stub(KafkaProducer.prototype, 'connect').returns(Promise.resolve())
@@ -208,7 +214,69 @@ Test('Producer', producerTest => {
       sandbox.stub(KafkaProducer.prototype, 'disconnect').yields()
       sandbox.stub(logger, 'isErrorEnabled').value(true)
       sandbox.stub(logger, 'isDebugEnabled').value(true)
+      await Producer.connectAll([])
       t.end()
+    })
+
+    disconnectTest.test('refuse to create a producer once all are disconnected, until connectAll', async test => {
+      const topicName = 'closedTopic'
+      await Producer.disconnect()
+      try {
+        await Producer.produceMessage({}, { topicName }, {})
+        test.fail('produced after disconnect')
+      } catch (err) {
+        test.ok(err.message.includes('Producers are closed'), 'refused with the reason')
+      }
+      test.equal(getProducerWithoutThrowError(topicName), null, 'no producer was created')
+      await Producer.connectAll([])
+      test.ok(await Producer.produceMessage({}, { topicName }, {}), 'connectAll opens the registry again')
+      await Producer.disconnect(topicName)
+      test.end()
+    })
+
+    disconnectTest.test('wait for a producer that is still connecting, and leave none behind', async test => {
+      const topicName = 'connectingTopic'
+      let connected
+      KafkaProducer.prototype.connect.returns(new Promise(resolve => { connected = resolve }))
+      const sends = [Producer.produceMessage({}, { topicName }, {}), Producer.produceMessage({}, { topicName }, {})]
+      let stopped = false
+      const stop = Producer.disconnect().then(() => { stopped = true })
+      await new Promise(resolve => setImmediate(resolve))
+      test.notOk(stopped, 'waits while it is connecting')
+
+      connected()
+      await Promise.all([...sends, stop])
+      test.equal(KafkaProducer.prototype.connect.callCount, 1, 'simultaneous first messages share one producer')
+      test.equal(KafkaProducer.prototype.disconnect.callCount, 1, 'which was disconnected')
+      test.equal(getProducerWithoutThrowError(topicName), null, 'no producer left')
+      test.end()
+    })
+
+    disconnectTest.test('refuse messages of a producer whose connect failed, and still finish', async test => {
+      const topicName = 'failingTopic'
+      let fail
+      KafkaProducer.prototype.connect.returns(new Promise((resolve, reject) => { fail = reject }))
+      const send = Producer.produceMessage({}, { topicName }, {}).then(() => 'sent', err => err.message)
+      const stop = Producer.disconnect()
+      const stopOne = Producer.disconnect(topicName).then(() => 'stopped', err => err.message)
+      fail(new Error('broker unreachable'))
+      await stop
+      test.equal(await send, 'broker unreachable')
+      test.equal(await stopOne, `No producer found for topic ${topicName}`)
+      test.end()
+    })
+
+    disconnectTest.test('stop every producer and report the ones that lost messages', async test => {
+      for (const topicName of ['deliveredTopic', 'lostTopic']) {
+        await Producer.produceMessage({}, { topicName }, {})
+      }
+      Producer.getProducer('deliveredTopic').disconnect = cb => cb(null)
+      Producer.getProducer('lostTopic').disconnect = cb => cb(new Error('3 queued messages could not be delivered'))
+      const message = await Producer.disconnect().then(() => 'no error', err => err.message)
+      test.ok(message.includes('lostTopic') && message.includes('3 queued messages could not be delivered'), message)
+      test.notOk(message.includes('deliveredTopic'), 'only the failed one is named')
+      test.equal(getProducerWithoutThrowError('lostTopic'), null, 'none is left')
+      test.end()
     })
 
     disconnectTest.afterEach(t => {
@@ -707,10 +775,11 @@ Test('Producer', producerTest => {
       test.end()
     })
 
-    await connectAllTest.test('Log errors but not cancel the process', async test => {
+    await connectAllTest.test('fail with the error of the producer that could not connect', async test => {
       // Arrange
       const ProducerProxy = rewire(`${src}/util/producer`)
-      ProducerProxy.__set__({ Producer: () => { throw new Error() } })
+      const failure = new Error('broker unreachable')
+      ProducerProxy.__set__({ Producer: function () { throw failure } })
       ProducerProxy.__set__('listOfProducers', {
         test3: {
           producer: {}
@@ -730,12 +799,11 @@ Test('Producer', producerTest => {
       }]
       try {
         await ProducerProxy.connectAll(configs)
-        test.fail()
-        test.end()
+        test.fail('connected')
       } catch (err) {
-        test.pass(err.message)
-        test.end()
+        test.equal(err, failure)
       }
+      test.end()
     })
 
     connectAllTest.end()

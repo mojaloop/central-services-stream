@@ -33,12 +33,14 @@
  * @module src/handlers/lib/kafka
  */
 
+const stringify = require('safe-stable-stringify')
 const Consumer = require('../../src').Kafka.Consumer
 const ErrorHandler = require('@mojaloop/central-services-error-handling')
 const { stateList } = require('../constants')
 const logger = require('../lib/logger').logger
 
 const listOfConsumers = {}
+const connectingConsumers = new Set()
 
 /**
  * Health tracking for consumers.
@@ -124,6 +126,7 @@ const createHandler = async (topicName, config, command) => {
   }
 
   let connectedTimeStamp = 0
+  connectingConsumers.add(consumer)
   try {
     await consumer.connect()
     logger.verbose(`CreateHandler::connect - successfully connected to topics: [${topicNameArray}]`)
@@ -145,6 +148,7 @@ const createHandler = async (topicName, config, command) => {
       connectedTimeStamp
     }
   })
+  connectingConsumers.delete(consumer)
 }
 
 /**
@@ -246,10 +250,13 @@ const getMetadataPromise = (consumer, topic) => {
 }
 
 const disconnectAll = async () => {
-  for (const { consumer } of Object.values(listOfConsumers)) {
-    await new Promise((resolve) => {
-      consumer.disconnect(resolve)
-    })
+  const consumers = new Set([...connectingConsumers, ...Object.values(listOfConsumers).map(({ consumer }) => consumer)])
+  const stops = await Promise.allSettled([...consumers].map(consumer => new Promise((resolve, reject) => {
+    consumer.disconnect(err => err ? reject(err) : resolve())
+  })))
+  const errors = stops.filter(({ status }) => status === 'rejected').map(({ reason }) => `${reason}`)
+  if (errors.length) {
+    throw ErrorHandler.Factory.createInternalServerFSPIOPError(`Some Consumers could not be disconnected: ${stringify(errors)}`)
   }
 }
 

@@ -243,6 +243,32 @@ Test('Consumer', ConsumerTest => {
       test.end()
     })
 
+    disconnectAllTest.test('stop all consumers at the same time, one still connecting included', async (test) => {
+      const ConsumerProxy = rewire(`${src}/util/consumer`)
+      const stops = []
+      const connects = []
+      ConsumerProxy.__set__('Consumer', class {
+        connect () { return new Promise(resolve => connects.push(resolve)) }
+        consume () {}
+        disconnect (cb) { stops.push(cb) }
+      })
+      const handlers = [['topic_a', 'topic_b'], 'topic_c', 'topic_d'].map(topic => ConsumerProxy.createHandler(topic, { rdkafkaConf: {} }, () => {}))
+      connects[0]()
+      connects[1]()
+      await Promise.all(handlers.slice(0, 2))
+
+      const stopped = ConsumerProxy.disconnectAll().then(() => 'no error', err => err.message)
+      test.equal(stops.length, 3, 'each consumer is stopped once, before the first has finished')
+
+      connects[2]()
+      await handlers[2]
+      stops[0]()
+      stops[1](new Error('disconnect failed'))
+      stops[2]()
+      test.ok((await stopped).includes('disconnect failed'), 'a failed stop is reported')
+      test.end()
+    })
+
     disconnectAllTest.end()
   })
 

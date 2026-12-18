@@ -163,10 +163,6 @@ class KafkaConsumer extends KafkaClient {
     this._dummyFunction()
   }
 
-  setDefaultConsumeLoopTimeoutDelay () {
-    this._dummyFunction()
-  }
-
   assignments () {
     this._dummyFunction()
     return [{ topic: 'test', partition: 0 }]
@@ -177,63 +173,29 @@ class KafkaConsumer extends KafkaClient {
     return topics
   }
 
+  // Answers each fetch later and exactly once, like the real client. After the given number
+  // of rounds a fetch stays out, as on a topic without messages
+  constructor ({ rounds = Infinity } = {}) {
+    super()
+    this._roundsLeft = rounds
+  }
+
   consume (number, cb) {
-    if ((number && typeof number === 'number') || (number && cb)) {
-      if (cb === undefined) {
-        cb = function () {}
-      } else if (typeof cb !== 'function') {
-        throw new TypeError('Callback must be a function')
-      }
-    } else {
-      // See https://github.com/Blizzard/node-rdkafka/issues/220
-      // Docs specify just a callback can be provided but really we needed
-      // a fallback to the number argument
-      // @deprecated
-      if (cb === undefined) {
-        if (typeof number === 'function') {
-          cb = number
-        } else {
-          cb = function () {}
-        }
-      }
-    }
-
-    const encoding = 'utf8'
-
-    const bufferedMessage = Buffer.from(JSON.stringify({
-      hello: 'world'
-    }), encoding)
-
-    const messageSample = {
-      value: bufferedMessage,
+    if (this._roundsLeft <= 0) return
+    const value = Buffer.from(JSON.stringify({ hello: 'world' }), 'utf8')
+    const messages = Array.from({ length: Math.min(number, 9) }, (_, index) => ({
+      value,
       topic: 'test',
       partition: 0,
-      offset: 1,
-      key: 'key',
-      size: bufferedMessage.length,
-      timestamp: (new Date()).getTime()
-    }
-
-    if (number > 0) {
-      let messageBatchSample = [0, 1, 2, 3, 4, 5, 6, 7, 9]
-
-      messageBatchSample = messageBatchSample.map(index => {
-        const newMessageSample = { ...messageSample }
-        newMessageSample.key = index
-        newMessageSample.offset = index
-        newMessageSample.timestamp = (new Date()).getTime()
-        return newMessageSample
-      })
-
-      cb(null, messageBatchSample)
-      this.emit('batch', messageBatchSample)
-    }
-    const copyOfMessageSample = { ...messageSample }
-    // let copyOfMessageSample = {}
-    // Object.assign(copyOfMessageSample, messageSample)
-    cb(null, messageSample)
-    this.emit('data', copyOfMessageSample)
-    this._dummyFunction()
+      offset: index,
+      key: index,
+      size: value.length,
+      timestamp: Date.now()
+    }))
+    setImmediate(() => {
+      this._roundsLeft--
+      cb(null, messages)
+    })
   }
 
   commit (topicPartition) {
@@ -321,7 +283,8 @@ class KafkaProducer extends KafkaClient {
   setPollInterval () {
   }
 
-  flush () {
+  flush (timeout, cb) {
+    if (cb) setImmediate(cb)
   }
 
   produce () {
@@ -332,7 +295,8 @@ class KafkaSyncProducer extends KafkaClient {
   setPollInterval () {
   }
 
-  flush () {
+  flush (timeout, cb) {
+    if (cb) setImmediate(cb)
   }
 
   produce (arg1, arg2, arg3, arg4, arg5, arg6, arg7) {
