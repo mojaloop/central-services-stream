@@ -231,6 +231,104 @@ Test('Producer test', (producerTests) => {
     }
   })
 
+  producerTests.test('Test Producer::disconnect - calls back when it was never connected', (assert) => {
+    const producer = new Producer(config)
+    producer.disconnect((err) => {
+      assert.error(err, 'no error')
+      assert.end()
+    })
+  })
+
+  producerTests.test('Test Producer::disconnect - waits for every delivery before disconnecting', async (assert) => {
+    const producer = new Producer(config)
+    await producer.connect()
+    const client = producer._producer
+    let flushed
+    const flush = Sinon.stub(client, 'flush').callsFake((timeout, cb) => { flushed = cb })
+    const clientDisconnect = Sinon.spy(client, 'disconnect')
+
+    const removeAllListeners = Sinon.spy(client, 'removeAllListeners')
+
+    let secondDone = false
+    const stopped = new Promise(resolve => producer.disconnect(resolve))
+    const stoppedAgain = new Promise(resolve => producer.disconnect(resolve)).then(() => { secondDone = true })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(flush.firstCall.args[0], -1, 'flushes with no deadline')
+    assert.equal(flush.callCount, 1, 'one stop, however often it is asked for')
+    assert.equal(clientDisconnect.callCount, 0, 'still connected while messages are in flight')
+    assert.notOk(secondDone, 'the second caller waits too')
+
+    flushed()
+    assert.error(await stopped, 'no error')
+    await stoppedAgain
+    assert.equal(clientDisconnect.callCount, 1, 'disconnected once everything was delivered')
+    assert.ok(removeAllListeners.calledAfter(clientDisconnect), 'delivery reports are heard until then')
+    assert.end()
+  })
+
+  producerTests.test('Test Producer::disconnect - reports the messages that could not be delivered', async (assert) => {
+    const producer = new Producer(config)
+    await producer.connect()
+    const client = producer._producer
+    Sinon.stub(client, 'flush').callsFake((timeout, cb) => {
+      client.emit('delivery-report', new Error('message timed out'), { topic: 'test' })
+      client.emit('delivery-report', null, { topic: 'test', timestamp: Date.now() })
+      client.emit('delivery-report', new Error('message timed out'), { topic: 'test' })
+      setImmediate(cb)
+    })
+
+    client.emit('delivery-report', new Error('failed long before the stop'), { topic: 'test' })
+    const err = await new Promise(resolve => producer.disconnect(resolve))
+    assert.equal(err.message, '2 queued messages could not be delivered')
+    assert.end()
+  })
+
+  producerTests.test('Test Producer::disconnect - passes on an error of the client', async (assert) => {
+    const failure = new Error('client failed')
+    for (const method of ['flush', 'disconnect']) {
+      const producer = new Producer(config)
+      await producer.connect()
+      Sinon.stub(producer._producer, method).callsFake((...args) => args.at(-1)(failure))
+      assert.equal(await new Promise(resolve => producer.disconnect(resolve)), failure, method)
+    }
+    assert.end()
+  })
+
+  producerTests.test('Test Producer::disconnect - after a connect that failed', async (assert) => {
+    const client = new KafkaStubs.KafkaProducer()
+    client.isConnected = () => false
+    Sinon.stub(client, 'connect').callsFake((_options, cb) => cb(new Error('broker unreachable')))
+    const flush = Sinon.spy(client, 'flush')
+    Kafka.Producer.callsFake(() => client)
+    const producer = new Producer(config)
+
+    assert.equal(await producer.connect().then(() => 'connected', err => err.message), 'broker unreachable')
+    assert.error(await new Promise(resolve => producer.disconnect(resolve)), 'no error')
+    assert.equal(flush.callCount, 0, 'nothing to flush')
+    assert.end()
+  })
+
+  producerTests.test('Test Producer::disconnect - while it is connecting', async (assert) => {
+    const client = new KafkaStubs.KafkaProducer()
+    let ready
+    Sinon.stub(client, 'connect').callsFake((_options, cb) => {
+      ready = () => { client.emit('ready', {}); cb(null, {}) }
+    })
+    Kafka.Producer.callsFake(() => client)
+    const producer = new Producer(config)
+
+    const connected = producer.connect().then(() => 'connected', err => err.message)
+    let stopped = false
+    const stop = new Promise(resolve => producer.disconnect(resolve)).then(err => { stopped = true; return err })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.notOk(stopped, 'waits for the connect in progress')
+
+    ready()
+    assert.error(await stop, 'then stops')
+    assert.equal(await connected, 'Producer was disconnected while it was connecting')
+    assert.end()
+  })
+
   producerTests.test('Test Producer::sendMessage', (assert) => {
     assert.plan(3)
     const producer = new Producer(config)
