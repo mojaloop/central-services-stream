@@ -15,6 +15,9 @@ npm test
 # Run a single test file
 npx tapes 'test/unit/kafka/consumer.test.js' | tap-spec
 
+# Integration tests against a real Kafka, started for the run and removed after it
+npm run test:integration
+
 # Lint
 npm run lint
 npm run lint:fix
@@ -46,6 +49,10 @@ Key configuration options:
 - `batchSize` - Messages per batch (poll/recursive modes)
 - `messageAsJSON: true` - Auto-parse JSON messages
 - `deserializeFn` - Custom deserialization function
+
+All modes take messages through `Session.fetch()` (`src/kafka/session.js`). A session is one connection: it counts the
+fetches and handler calls in progress, and `disconnect()` waits for them. New work of a consumer has to go through
+`fetch()`, `track()` or `enqueue()` of its session, otherwise a stop does not wait for it.
 
 ### Producer (`src/kafka/producer.js`)
 - Wraps node-rdkafka Producer/HighLevelProducer

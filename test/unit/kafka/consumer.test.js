@@ -457,7 +457,7 @@ Test('Consumer test', (consumerTests) => {
       assert.equal(c.isEventStatsConnectionHealthy(), true, 'health still tracked from the same stats')
       assert.deepEqual((await assignedFor()).map(v => v.value), [3], 'assigned partitions recorded for the consumer group')
 
-      c.disconnect()
+      await new Promise(resolve => c.disconnect(resolve))
       assert.equal((await assignedFor()).length, 0, 'series removed on disconnect')
     } catch (err) {
       assert.fail(err.message)
@@ -557,6 +557,7 @@ Test('Consumer test', (consumerTests) => {
   })
 
   consumerTests.test('Test Consumer::consume flow sync=false, messageAsJson=true', (assert) => {
+    Kafka.KafkaConsumer.callsFake(() => new KafkaStubs.KafkaConsumer({ rounds: 1 }))
     assert.plan(5)
     config = {
       options: {
@@ -622,6 +623,7 @@ Test('Consumer test', (consumerTests) => {
   })
 
   consumerTests.test('Test Consumer::consume flow sync=false, messageAsJson=false', (assert) => {
+    Kafka.KafkaConsumer.callsFake(() => new KafkaStubs.KafkaConsumer({ rounds: 1 }))
     assert.plan(5)
     config = {
       options: {
@@ -692,6 +694,7 @@ Test('Consumer test', (consumerTests) => {
   })
 
   consumerTests.test('Test Consumer::consume flow sync=true, messageAsJson=true', (assert) => {
+    Kafka.KafkaConsumer.callsFake(() => new KafkaStubs.KafkaConsumer({ rounds: 1 }))
     assert.plan(5)
     config = {
       options: {
@@ -757,6 +760,7 @@ Test('Consumer test', (consumerTests) => {
   })
 
   consumerTests.test('Test Consumer::consume flow sync=true, messageAsJson=false', (assert) => {
+    Kafka.KafkaConsumer.callsFake(() => new KafkaStubs.KafkaConsumer({ rounds: 1 }))
     assert.plan(5)
     config = {
       options: {
@@ -822,6 +826,7 @@ Test('Consumer test', (consumerTests) => {
   })
 
   consumerTests.test('Test Consumer::consume flow sync=true, messageAsJson=false with callback exception', (assert) => {
+    Kafka.KafkaConsumer.callsFake(() => new KafkaStubs.KafkaConsumer({ rounds: 1 }))
     config = {
       options: {
         mode: ConsumerEnums.CONSUMER_MODES.flow,
@@ -925,6 +930,7 @@ Test('Consumer test', (consumerTests) => {
   })
 
   consumerTests.test('Test Consumer::consume flow sync=false, messageAsJson=false with callback exception', (assert) => {
+    Kafka.KafkaConsumer.callsFake(() => new KafkaStubs.KafkaConsumer({ rounds: 1 }))
     config = {
       options: {
         mode: ConsumerEnums.CONSUMER_MODES.flow,
@@ -2174,6 +2180,7 @@ Test('Consumer test', (consumerTests) => {
   })
 
   consumerTests.test('Test Consumer::consume flow sync=false, messageAsJson=true - invalid CONSUMER MODE SELECTED', (assert) => {
+    Kafka.KafkaConsumer.callsFake(() => new KafkaStubs.KafkaConsumer({ rounds: 1 }))
     assert.plan(5)
     config = {
       options: {
@@ -2382,9 +2389,12 @@ Test('Consumer test for KafkaConsumer events', (consumerTests) => {
       assert.ok(arg, 'partition.eof')
     })
 
-    c.connect().then(result => {
+    return c.connect().then(result => {
       assert.ok(result, 'connection result received')
-      c.disconnect(discoCallback())
+      return new Promise(resolve => c.disconnect((err) => {
+        discoCallback(err)
+        resolve()
+      }))
     })
   }))
 
@@ -2450,57 +2460,58 @@ Test('Consumer test for KafkaConsumer events', (consumerTests) => {
   consumerTests.end()
 })
 
+const syncConfig = (options) => ({
+  options: {
+    messageCharset: 'utf8',
+    messageAsJSON: true,
+    sync: true,
+    syncConcurrency: 1,
+    consumeTimeout: 10,
+    ...options
+  },
+  rdkafkaConf: {
+    'group.id': 'kafka-test',
+    'metadata.broker.list': 'localhost:9092',
+    'enable.auto.commit': false
+  },
+  topicConf: {},
+  logger
+})
+
+const kafkaMessage = (offset) => {
+  const value = Buffer.from(JSON.stringify({ offset }), 'utf8')
+  return { value, topic: 'test', partition: 0, offset, key: 'key', size: value.length, timestamp: Date.now() }
+}
+
+const deferred = () => {
+  let resolve
+  const promise = new Promise(_resolve => { resolve = _resolve })
+  return { promise, resolve }
+}
+
+const flush = async () => {
+  for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve))
+}
+
 Test('Consumer flow mode', (flowTests) => {
   let sandbox
   const topicsList = ['test']
 
-  const flowConfig = (options = {}) => ({
-    options: {
-      mode: ConsumerEnums.CONSUMER_MODES.flow,
-      messageCharset: 'utf8',
-      messageAsJSON: true,
-      sync: true,
-      syncConcurrency: 1,
-      consumeTimeout: 10,
-      ...options
-    },
-    rdkafkaConf: {
-      'group.id': 'kafka-test',
-      'metadata.broker.list': 'localhost:9092',
-      'enable.auto.commit': false
-    },
-    topicConf: {},
-    logger
-  })
+  const flowConfig = (options = {}) => syncConfig({ mode: ConsumerEnums.CONSUMER_MODES.flow, ...options })
 
-  const kafkaMessage = (offset) => {
-    const value = Buffer.from(JSON.stringify({ offset }), 'utf8')
-    return { value, topic: 'test', partition: 0, offset, key: 'key', size: value.length, timestamp: Date.now() }
-  }
-
-  const deferred = () => {
-    let resolve
-    const promise = new Promise(_resolve => { resolve = _resolve })
-    return { promise, resolve }
-  }
-
-  const flush = async () => {
-    for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve))
-  }
-
-  // Connects and starts consuming, capturing the flow-mode callback so a test
-  // can deliver messages (or a consume-loop error) one at a time.
+  // Connects and starts consuming. The function returned answers the fetch that is out
+  // with a message, an error or nothing.
   const consumeCapturingFlow = async (c, workDoneCb) => {
     await c.connect()
-    let flowCb
-    sandbox.stub(c._consumer, 'consume').callsFake(cb => { flowCb = cb })
+    let fetched
+    sandbox.stub(c._consumer, 'consume').callsFake((_count, cb) => { fetched = cb })
     c.consume(workDoneCb)
-    return flowCb
+    return (error, message) => fetched(error, message ? [message] : [])
   }
 
   flowTests.beforeEach((test) => {
     sandbox = Sinon.createSandbox()
-    sandbox.stub(Kafka, 'KafkaConsumer').callsFake(() => new KafkaStubs.KafkaConsumer())
+    sandbox.stub(Kafka, 'KafkaConsumer').callsFake(() => new KafkaStubs.KafkaConsumer({ rounds: 0 }))
     test.end()
   })
 
@@ -2509,21 +2520,31 @@ Test('Consumer flow mode', (flowTests) => {
     test.end()
   })
 
-  flowTests.test('connect - sets consumeLoopTimeoutDelay on the client only when configured', async (assert) => {
-    const setDelay = sandbox.spy(KafkaStubs.KafkaConsumer.prototype, 'setDefaultConsumeLoopTimeoutDelay')
+  flowTests.test('consume - fetches one message after another, and waits consumeLoopTimeoutDelay after an empty fetch', async (assert) => {
+    for (const [consumeLoopTimeoutDelay, expected] of [[undefined, 500], [30, 30], [0, 0]]) {
+      const c = new Consumer(topicsList, flowConfig({ consumeLoopTimeoutDelay }))
+      const deliver = await consumeCapturingFlow(c, async () => {})
+      const { consume } = c._consumer
+      assert.equal(consume.callCount, 1, 'the first fetch is out')
+      assert.equal(consume.firstCall.args[0], 1, 'for one message')
 
-    await new Consumer(topicsList, flowConfig()).connect()
-    assert.ok(setDelay.notCalled, 'not set when the option is absent')
+      deliver(null, kafkaMessage(1))
+      assert.equal(consume.callCount, 2, 'the next one follows the message at once')
 
-    await new Consumer(topicsList, flowConfig({ consumeLoopTimeoutDelay: 1 })).connect()
-    assert.ok(setDelay.calledOnceWithExactly(1), 'set to the configured value')
-
-    await new Consumer(topicsList, flowConfig({ consumeLoopTimeoutDelay: 0 })).connect()
-    assert.ok(setDelay.calledWithExactly(0), 'zero is a valid value')
+      const timeout = sandbox.stub(global, 'setTimeout')
+      deliver(null, null)
+      const [next, delay] = timeout.firstCall.args
+      timeout.restore()
+      assert.equal(consume.callCount, 2, 'no fetch right after an empty one')
+      assert.equal(delay, expected, `waits ${expected} ms with consumeLoopTimeoutDelay ${consumeLoopTimeoutDelay}`)
+      next()
+      assert.equal(consume.callCount, 3, 'then fetches again')
+    }
     assert.end()
   })
 
   flowTests.test('consume - an unrecognised mode with sync=true runs the flow consumer and passes a single message', async (assert) => {
+    Kafka.KafkaConsumer.callsFake(() => new KafkaStubs.KafkaConsumer({ rounds: 1 }))
     const c = new Consumer(topicsList, flowConfig({ mode: undefined }))
     await c.connect()
     const received = deferred()
@@ -2554,7 +2575,7 @@ Test('Consumer flow mode', (flowTests) => {
     assert.ok(pause.notCalled, 'not paused below flowMaxQueueSize')
     for (let offset = 4; offset <= 5; offset++) flowCb(null, kafkaMessage(offset))
     assert.ok(pause.calledWithExactly(assigned), 'paused when the queue reached flowMaxQueueSize')
-    assert.ok(c._flowPaused, 'consumer marked paused')
+    assert.ok(c._session.paused, 'consumer marked paused')
     const pauseCount = pause.callCount
 
     await flush()
@@ -2567,7 +2588,7 @@ Test('Consumer flow mode', (flowTests) => {
     inFlight[2].resolve(true)
     await flush()
     assert.ok(resume.calledWithExactly(assigned), 'resumed once the queue fell to half')
-    assert.notOk(c._flowPaused, 'consumer marked resumed')
+    assert.notOk(c._session.paused, 'consumer marked resumed')
 
     inFlight[3].resolve(true)
     await flush()
@@ -2583,7 +2604,7 @@ Test('Consumer flow mode', (flowTests) => {
     const pause = sandbox.spy(c._consumer, 'pause')
 
     for (let offset = 1; offset <= 3; offset++) flowCb(null, kafkaMessage(offset))
-    assert.ok(c._flowPaused, 'consumer marked paused')
+    assert.ok(c._session.paused, 'consumer marked paused')
     const pauseCount = pause.callCount
 
     // A rebalance assigns a new, unpaused partition while the consumer is still marked paused
@@ -2592,7 +2613,7 @@ Test('Consumer flow mode', (flowTests) => {
     flowCb(null, { ...kafkaMessage(1), partition: 1 })
     assert.equal(pause.callCount, pauseCount + 1, 'paused again')
     assert.ok(pause.lastCall.calledWithExactly(reassigned), 'newly assigned partition paused with the rest')
-    assert.ok(c._flowPaused, 'consumer still marked paused')
+    assert.ok(c._session.paused, 'consumer still marked paused')
     assert.end()
   })
 
@@ -2616,11 +2637,11 @@ Test('Consumer flow mode', (flowTests) => {
 
     flowCb(null, kafkaMessage(1))
     assert.equal(errors.length, 1, 'error emitted')
-    assert.notOk(c._flowPaused, 'not marked paused')
+    assert.notOk(c._session.paused, 'not marked paused')
 
     flowCb(null, kafkaMessage(2))
     assert.ok(pause.calledTwice, 'pause retried')
-    assert.ok(c._flowPaused, 'marked paused after the retry succeeded')
+    assert.ok(c._session.paused, 'marked paused after the retry succeeded')
     assert.end()
   })
 
@@ -2641,7 +2662,7 @@ Test('Consumer flow mode', (flowTests) => {
     inFlight[0].resolve(true)
     await flush()
     assert.ok(errors.length >= 1, 'error emitted')
-    assert.ok(c._flowPaused, 'still marked paused')
+    assert.ok(c._session.paused, 'still marked paused')
     assert.end()
   })
 
@@ -2681,41 +2702,44 @@ Test('Consumer flow mode', (flowTests) => {
     assert.end()
   })
 
-  flowTests.test('isPollHealthy - a flow consumer is unhealthy once its consume loop has stopped', async (assert) => {
-    const c = new Consumer(topicsList, flowConfig())
+  flowTests.test('isPollHealthy - a flow consumer is unhealthy while its fetches fail, and healthy once one succeeds', async (assert) => {
+    const c = new Consumer(topicsList, flowConfig({ consumeLoopTimeoutDelay: 0 }))
     const flowCb = await consumeCapturingFlow(c, async () => true)
     const errors = []
     c.on('error', err => errors.push(err))
 
-    flowCb(new Error('consume loop terminated'))
+    flowCb(new Error('fetch failed'))
     assert.equal(errors.length, 1, 'error emitted')
     assert.notOk(c.isPollHealthy(), 'unhealthy')
+
+    while (c._consumer.consume.callCount < 2) await new Promise(resolve => setImmediate(resolve))
+    flowCb(null, null)
+    assert.ok(c.isPollHealthy(), 'healthy again')
     assert.end()
   })
 
-  flowTests.test('reconnect - a flow consumer stopped by an error is healthy and unpaused again after reconnecting and consuming', async (assert) => {
+  flowTests.test('reconnect - a flow consumer whose fetch failed is healthy and unpaused again after reconnecting and consuming', async (assert) => {
     const c = new Consumer(topicsList, flowConfig({ flowMaxQueueSize: 1, healthCheckPollInterval: 1000 }))
     const flowCb = await consumeCapturingFlow(c, () => new Promise(() => {}))
     c.on('error', () => {})
 
     flowCb(null, kafkaMessage(1))
-    assert.ok(c._flowPaused, 'paused before the failure')
+    assert.ok(c._session.paused, 'paused before the failure')
     c._lastProgressTime = Date.now() - 60000
-    flowCb(new Error('consume loop terminated'))
-    assert.notOk(c.isPollHealthy(), 'unhealthy once the loop has stopped')
+    flowCb(new Error('fetch failed'))
+    assert.notOk(c.isPollHealthy(), 'unhealthy after the failure')
 
     c.disconnect()
     await c.connect()
-    assert.notOk(c._flowPaused, 'new client starts unpaused')
+    assert.notOk(c._session.paused, 'new client starts unpaused')
     sandbox.stub(c._consumer, 'consume')
     c.consume(async () => true)
-    assert.notOk(c._flowLoopStopped, 'new consume loop not marked stopped')
     assert.ok(c.isPollHealthy(), 'healthy again after reconnecting')
     assert.ok(Date.now() - c._lastProgressTime < 1000, 'progress window restarted')
     assert.end()
   })
 
-  flowTests.test('disconnect - clears the pause so tasks finishing afterwards do not resume the disconnected client', async (assert) => {
+  flowTests.test('disconnect - tasks finishing during the stop do not resume the client', async (assert) => {
     const c = new Consumer(topicsList, flowConfig({ flowMaxQueueSize: 1 }))
     const inFlight = []
     const flowCb = await consumeCapturingFlow(c, () => {
@@ -2727,47 +2751,56 @@ Test('Consumer flow mode', (flowTests) => {
     c.on('error', err => errors.push(err))
 
     flowCb(null, kafkaMessage(1))
-    assert.ok(c._flowPaused, 'paused before disconnecting')
+    assert.ok(c._session.paused, 'paused before disconnecting')
     const resume = sandbox.spy(c._consumer, 'resume')
-    c.disconnect()
-    assert.notOk(c._flowPaused, 'pause cleared on disconnect')
+    const stopped = new Promise(resolve => c.disconnect(resolve))
 
     await flush()
+    flowCb(null, null)
     inFlight[0].resolve(true)
-    await flush()
-    assert.ok(resume.neverCalledWith(c._consumer.assignments()), 'assigned partitions not resumed')
+    await stopped
+    assert.equal(resume.callCount, 0, 'nothing resumed')
     assert.equal(errors.length, 0, 'no error emitted')
     assert.end()
   })
 
-  flowTests.test('reconnect - an error from the previous client\'s consume loop does not mark the new loop stopped', async (assert) => {
+  flowTests.test('reconnect - right after a disconnect, each connection finishes on its own', async (assert) => {
     const c = new Consumer(topicsList, flowConfig())
-    const oldFlowCb = await consumeCapturingFlow(c, async () => true)
-    const errors = []
-    c.on('error', err => errors.push(err))
+    const work = deferred()
+    const oldFlowCb = await consumeCapturingFlow(c, () => work.promise)
+    const oldClient = c._consumer
+    const oldDisconnect = sandbox.spy(oldClient, 'disconnect')
+    oldFlowCb(null, kafkaMessage(1))
 
-    c.disconnect()
+    const stopped = new Promise(resolve => c.disconnect(resolve))
     await c.connect()
-    sandbox.stub(c._consumer, 'consume')
+    const newClient = c._consumer
+    const newDisconnect = sandbox.spy(newClient, 'disconnect')
+    sandbox.stub(newClient, 'consume')
     c.consume(async () => true)
 
-    oldFlowCb(new Error('KafkaConsumer is not connected'))
-    assert.notOk(c._flowLoopStopped, 'new loop not marked stopped')
-    assert.ok(c.isPollHealthy(), 'still healthy')
-    assert.equal(errors.length, 0, 'no error emitted')
+    oldFlowCb(new Error('fetch failed'))
+    assert.ok(c.isPollHealthy(), 'a failure on the old connection says nothing about the new one')
+    await flush()
+    assert.equal(oldDisconnect.callCount, 0, 'the old client waits for its message')
+
+    work.resolve(true)
+    await stopped
+    assert.equal(oldDisconnect.callCount, 1, 'then the old client is disconnected')
+    assert.equal(newDisconnect.callCount, 0, 'the new one stays connected')
     assert.end()
   })
 
-  flowTests.test('isPollHealthy - a flow consumer without sync relies on the consume loop only', async (assert) => {
+  flowTests.test('isPollHealthy - a flow consumer without sync relies on its fetches only', async (assert) => {
     const c = new Consumer(topicsList, flowConfig({ sync: false, healthCheckPollInterval: 1000 }))
     const flowCb = await consumeCapturingFlow(c, () => new Promise(() => {}))
     flowCb(null, kafkaMessage(1))
     c._lastPolledTime = Date.now() - 60000
     c._lastProgressTime = Date.now() - 60000
-    assert.ok(c.isPollHealthy(), 'healthy while the loop runs')
+    assert.ok(c.isPollHealthy(), 'healthy while they succeed')
 
-    flowCb(new Error('consume loop terminated'))
-    assert.notOk(c.isPollHealthy(), 'unhealthy once the loop has stopped')
+    flowCb(new Error('fetch failed'))
+    assert.notOk(c.isPollHealthy(), 'unhealthy once one failed')
     assert.end()
   })
 
@@ -2790,7 +2823,7 @@ Test('Consumer flow mode', (flowTests) => {
       await flush()
       assert.ok(pause.notCalled, `mode ${mode}: never paused`)
       assert.ok(resume.neverCalledWith(c._consumer.assignments()), `mode ${mode}: assigned partitions never resumed`)
-      assert.notOk(c._flowPaused, `mode ${mode}: not marked paused`)
+      assert.notOk(c._session.paused, `mode ${mode}: not marked paused`)
       c.disconnect()
     }
     assert.end()
@@ -2809,4 +2842,345 @@ Test('Consumer flow mode', (flowTests) => {
   })
 
   flowTests.end()
+})
+
+Test('Consumer stop', (stopTests) => {
+  let sandbox
+  const topicsList = ['test']
+  const { recursive, poll, flow } = ConsumerEnums.CONSUMER_MODES
+
+  const stopConfig = (options) => syncConfig({ batchSize: 1, recursiveTimeout: 10, pollFrequency: 10, ...options })
+
+  const consumeCapturing = async (c, workDoneCb) => {
+    await c.connect()
+    const fetches = []
+    sandbox.stub(c._consumer, 'consume').callsFake((...args) => { fetches.push(args[args.length - 1]) })
+    c.consume(workDoneCb)
+    return fetches
+  }
+
+  const stop = (c) => {
+    const state = { done: false }
+    state.promise = new Promise((resolve, reject) => c.disconnect((err, metrics) => {
+      state.done = true
+      return err ? reject(err) : resolve(metrics)
+    }))
+    return state
+  }
+
+  stopTests.beforeEach((test) => {
+    sandbox = Sinon.createSandbox()
+    sandbox.stub(Kafka, 'KafkaConsumer').callsFake(() => new KafkaStubs.KafkaConsumer())
+    test.end()
+  })
+
+  stopTests.afterEach((test) => {
+    sandbox.restore()
+    test.end()
+  })
+
+  stopTests.test('recursive - finishes the message in progress before disconnecting, and fetches nothing more', async (assert) => {
+    const c = new Consumer(topicsList, stopConfig({ mode: recursive }))
+    const work = deferred()
+    const handled = []
+    const fetches = await consumeCapturing(c, async (_err, messages) => {
+      handled.push(messages)
+      await work.promise
+    })
+    const clientDisconnect = sandbox.spy(c._consumer, 'disconnect')
+
+    fetches[0](null, [kafkaMessage(1)])
+    const stopping = stop(c)
+    await flush()
+    assert.equal(handled.length, 1, 'the fetched message is being handled')
+    assert.equal(clientDisconnect.callCount, 0, 'still connected while it is in progress')
+    assert.notOk(stopping.done, 'the stop waits for it')
+
+    work.resolve()
+    await stopping.promise
+    assert.equal(clientDisconnect.callCount, 1, 'disconnected once it finished')
+    assert.equal(fetches.length, 1, 'no fetch after the stop began')
+    assert.end()
+  })
+
+  stopTests.test('recursive - a fetch still out when the stop begins is finished first', async (assert) => {
+    const c = new Consumer(topicsList, stopConfig({ mode: recursive }))
+    const handled = []
+    const fetches = await consumeCapturing(c, async (_err, messages) => { handled.push(messages) })
+    const clientDisconnect = sandbox.spy(c._consumer, 'disconnect')
+
+    const stopping = stop(c)
+    await flush()
+    assert.equal(clientDisconnect.callCount, 0, 'still connected while the fetch is out')
+
+    fetches[0](null, [kafkaMessage(1)])
+    await stopping.promise
+    assert.equal(handled.length, 1, 'the message that fetch returned was handled')
+    assert.equal(clientDisconnect.callCount, 1, 'then disconnected')
+    assert.end()
+  })
+
+  stopTests.test('poll - fetches one at a time, finishes the one still out, and polls no more', async (assert) => {
+    const pollFrequency = 5
+    const c = new Consumer(topicsList, stopConfig({ mode: poll, pollFrequency }))
+    const handled = []
+    const fetches = await consumeCapturing(c, async (_err, messages) => { handled.push(messages) })
+    const severalPolls = () => new Promise(resolve => setTimeout(resolve, 10 * pollFrequency))
+    await severalPolls()
+    assert.equal(fetches.length, 1, 'no second fetch while the first is out')
+    fetches[0](null, [])
+    await severalPolls()
+    assert.equal(fetches.length, 2, 'the next one once it returned')
+    const clientDisconnect = sandbox.spy(c._consumer, 'disconnect')
+
+    const stopping = stop(c)
+    await flush()
+    assert.equal(clientDisconnect.callCount, 0, 'still connected while a fetch is out')
+
+    fetches[1](null, [kafkaMessage(1)])
+    await stopping.promise
+    assert.equal(handled.length, 1, 'the fetched message was handled')
+    assert.equal(clientDisconnect.callCount, 1, 'then disconnected')
+    await severalPolls()
+    assert.equal(fetches.length, 2, 'no poll after the stop began')
+    assert.end()
+  })
+
+  stopTests.test('flow - finishes the message in progress and the one its last fetch returns, and fetches nothing more', async (assert) => {
+    const c = new Consumer(topicsList, stopConfig({ mode: flow }))
+    const work = deferred()
+    const handled = []
+    const fetches = await consumeCapturing(c, async (_err, message) => {
+      handled.push(message)
+      await work.promise
+    })
+    const pause = sandbox.spy(c._consumer, 'pause')
+    const resume = sandbox.spy(c._consumer, 'resume')
+    const clientDisconnect = sandbox.spy(c._consumer, 'disconnect')
+
+    fetches[0](null, [kafkaMessage(1)])
+    const stopping = stop(c)
+    await flush()
+    assert.equal(pause.callCount, 1, 'paused when the stop began')
+
+    fetches[1](null, [kafkaMessage(2)])
+    await flush()
+    assert.equal(fetches.length, 2, 'no fetch after the stop began')
+    assert.equal(clientDisconnect.callCount, 0, 'still connected while work is in progress')
+
+    work.resolve()
+    await stopping.promise
+    assert.equal(handled.length, 2, 'both messages were handled')
+    assert.equal(clientDisconnect.callCount, 1, 'disconnected once they finished')
+    assert.equal(resume.callCount, 0, 'nothing resumed')
+    assert.end()
+  })
+
+  stopTests.test('without sync - waits for every handler call to settle', async (assert) => {
+    const c = new Consumer(topicsList, stopConfig({ mode: recursive, sync: false }))
+    const work = deferred()
+    const fetches = await consumeCapturing(c, () => work.promise)
+    const clientDisconnect = sandbox.spy(c._consumer, 'disconnect')
+
+    fetches[0](null, [kafkaMessage(1)])
+    const stopping = stop(c)
+    await flush()
+    assert.equal(clientDisconnect.callCount, 0, 'still connected while the handler runs')
+
+    work.resolve()
+    await stopping.promise
+    assert.equal(clientDisconnect.callCount, 1, 'disconnected once it settled')
+    assert.end()
+  })
+
+  for (const [name, mode] of Object.entries({ recursive, poll, flow })) {
+    for (const sync of [true, false]) {
+      stopTests.test(`${name}, sync ${sync} - a handler that throws is reported and does not hold up the stop`, async (assert) => {
+        const c = new Consumer(topicsList, stopConfig({ mode, sync }))
+        const failure = new Error('handler threw')
+        const errors = []
+        c.on('error', err => errors.push(err))
+        const fetches = await consumeCapturing(c, () => { throw failure })
+        while (!fetches.length) await new Promise(resolve => setImmediate(resolve))
+
+        fetches[0](null, [kafkaMessage(1)])
+        await flush()
+        assert.deepEqual(errors, [failure], 'the error is emitted once')
+
+        const stopping = stop(c)
+        await flush()
+        fetches.slice(1).forEach(fetched => fetched(null, []))
+        await flush()
+        assert.ok(stopping.done, 'the stop finished')
+        assert.end()
+      })
+    }
+  }
+
+  stopTests.test('while it is connecting - waits for the connect, consumes nothing, and connect() rejects', async (assert) => {
+    const client = new KafkaStubs.KafkaConsumer()
+    let ready
+    sandbox.stub(client, 'connect').callsFake((_options, cb) => {
+      ready = () => { client.emit('ready', {}); cb(null, {}) }
+    })
+    Kafka.KafkaConsumer.callsFake(() => client)
+    const subscribe = sandbox.spy(client, 'subscribe')
+    const clientDisconnect = sandbox.spy(client, 'disconnect')
+    const c = new Consumer(topicsList, stopConfig({ mode: recursive }))
+
+    const connected = c.connect().then(() => 'connected', err => err.message)
+    const stopping = stop(c)
+    await flush()
+    assert.equal(clientDisconnect.callCount, 0, 'not disconnected while it is connecting')
+
+    ready()
+    await stopping.promise
+    assert.equal(await connected, 'Consumer was disconnected while it was connecting')
+    assert.equal(subscribe.callCount, 0, 'never subscribed')
+    assert.equal(clientDisconnect.callCount, 1, 'disconnected once connected')
+    assert.equal(client.listenerCount('event.error'), 0, 'and no longer listened to')
+    assert.end()
+  })
+
+  stopTests.test('consume() after the stop starts nothing', async (assert) => {
+    for (const mode of [recursive, poll, flow]) {
+      const c = new Consumer(topicsList, stopConfig({ mode, pollFrequency: 1 }))
+      await c.connect()
+      const { client } = c._session
+      await stop(c).promise
+      const consume = sandbox.spy(client, 'consume')
+      c.consume(async () => {})
+      await new Promise(resolve => setTimeout(resolve, 20))
+      assert.equal(consume.callCount, 0, `mode ${mode}: no fetch`)
+      assert.equal(c._session.pollIntervals.length, 0, `mode ${mode}: no timer`)
+    }
+    assert.end()
+  })
+
+  stopTests.test('passes on an error of the client', async (assert) => {
+    const c = new Consumer(topicsList, stopConfig({ mode: recursive }))
+    await c.connect()
+    const failure = new Error('client failed')
+    sandbox.stub(c._consumer, 'disconnect').callsFake(cb => cb(failure))
+    assert.equal(await stop(c).promise.catch(err => err), failure)
+    assert.end()
+  })
+
+  stopTests.test('a message that cannot be parsed does not hold up the stop', async (assert) => {
+    for (const mode of [recursive, poll, flow]) {
+      const failure = new Error('not JSON')
+      const c = new Consumer(topicsList, stopConfig({ mode, deserializeFn: () => { throw failure } }))
+      const fetches = await consumeCapturing(c, async () => {})
+      while (!fetches.length) await new Promise(resolve => setImmediate(resolve))
+      assert.throws(() => fetches[0](null, [kafkaMessage(1)]), failure, `mode ${mode}: the error reaches the process`)
+      const stopping = stop(c)
+      await flush()
+      fetches.slice(1).forEach(fetched => fetched(null, []))
+      await stopping.promise
+    }
+    assert.end()
+  })
+
+  stopTests.test('without a connection - calls back, and consume() asks for one', async (assert) => {
+    const c = new Consumer(topicsList, stopConfig({ mode: recursive }))
+    assert.throws(() => c.consume(async () => {}), /call and await \.connect\(\)/)
+    await stop(c).promise
+    assert.pass('stopped')
+    assert.end()
+  })
+
+  stopTests.test('poll with sync - fetches no more than one batch ahead of the handler', async (assert) => {
+    const c = new Consumer(topicsList, stopConfig({ mode: poll, pollFrequency: 5 }))
+    const work = deferred()
+    const fetches = await consumeCapturing(c, () => work.promise)
+    const severalPolls = () => new Promise(resolve => setTimeout(resolve, 50))
+    for (let offset = 0; offset < 2; offset++) {
+      await severalPolls()
+      fetches[offset](null, [kafkaMessage(offset)])
+    }
+    await severalPolls()
+    assert.equal(fetches.length, 2, 'one batch in progress, one waiting, no third fetch')
+
+    work.resolve()
+    await severalPolls()
+    assert.equal(fetches.length, 3, 'the next fetch once the queue is empty')
+    const stopping = stop(c)
+    fetches[2](null, [])
+    await stopping.promise
+    assert.end()
+  })
+
+  stopTests.test('recursive - one fetch loop after a reconnect', async (assert) => {
+    const c = new Consumer(topicsList, stopConfig({ mode: recursive }))
+    const oldFetches = await consumeCapturing(c, async () => {})
+    const stopping = stop(c)
+    await flush()
+    oldFetches[0](null, [kafkaMessage(1)])
+    await stopping.promise
+    assert.equal(oldFetches.length, 1, 'the old loop ended')
+
+    const fetches = await consumeCapturing(c, async () => {})
+    fetches[0](null, [kafkaMessage(2)])
+    await flush()
+    assert.equal(fetches.length, 2, 'the new loop fetches once per batch')
+    assert.end()
+  })
+
+  stopTests.test('with sync - a listener of the error event that throws does not hold up the stop', async (assert) => {
+    const c = new Consumer(topicsList, stopConfig({ mode: recursive }))
+    const unhandled = []
+    const listeners = process.listeners('unhandledRejection')
+    process.removeAllListeners('unhandledRejection')
+    process.on('unhandledRejection', err => unhandled.push(err.message))
+    c.on('error', () => { throw new Error('listener failed') })
+    const fetches = await consumeCapturing(c, async () => { throw new Error('handler failed') })
+
+    fetches[0](null, [kafkaMessage(1)])
+    await flush()
+    const stopping = stop(c)
+    await flush()
+    fetches.slice(1).forEach(fetched => fetched(null, []))
+    await stopping.promise
+    process.removeAllListeners('unhandledRejection')
+    listeners.forEach(listener => process.on('unhandledRejection', listener))
+    assert.deepEqual(unhandled, ['listener failed'], 'its error is still reported')
+    assert.end()
+  })
+
+  stopTests.test('a second disconnect waits for the same stop', async (assert) => {
+    const c = new Consumer(topicsList, stopConfig({ mode: recursive }))
+    const work = deferred()
+    const fetches = await consumeCapturing(c, () => work.promise)
+    const clientDisconnect = sandbox.spy(c._consumer, 'disconnect')
+
+    fetches[0](null, [kafkaMessage(1)])
+    const first = stop(c)
+    const second = stop(c)
+    await flush()
+    assert.notOk(first.done || second.done, 'neither finishes while work is in progress')
+
+    work.resolve()
+    const [firstMetrics, secondMetrics] = await Promise.all([first.promise, second.promise])
+    assert.equal(clientDisconnect.callCount, 1, 'the client is disconnected once')
+    assert.equal(typeof firstMetrics.connectionOpened, 'number', 'the first caller gets the client metrics')
+    assert.deepEqual(secondMetrics, firstMetrics, 'the second caller gets the same')
+    assert.end()
+  })
+
+  stopTests.test('recursive - a consumer that is stopping is not reported as a stuck poller', async (assert) => {
+    const c = new Consumer(topicsList, stopConfig({ mode: recursive, healthCheckPollInterval: 1000 }))
+    const work = deferred()
+    const fetches = await consumeCapturing(c, () => work.promise)
+    fetches[0](null, [kafkaMessage(1)])
+    c._lastPolledTime = Date.now() - 2000
+    assert.notOk(c.isPollHealthy(), 'an old poll is unhealthy while running')
+
+    const stopping = stop(c)
+    assert.ok(c.isPollHealthy(), 'healthy while stopping')
+    work.resolve()
+    await stopping.promise
+    assert.end()
+  })
+
+  stopTests.end()
 })

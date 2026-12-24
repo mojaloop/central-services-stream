@@ -10,6 +10,8 @@ const SemConv = Object.freeze({ // https://www.npmjs.com/package/@opentelemetry/
 
 const OTEL_HEADERS = ['traceparent', 'tracestate', 'baggage']
 
+const FLUSH_UNTIL_DELIVERED_MS = -1
+
 const stateList = {
   PENDING: 'PENDING',
   DOWN: 'DOWN',
@@ -31,6 +33,7 @@ const kafkaBrokerStates = {
 module.exports = {
   SemConv,
   OTEL_HEADERS,
+  FLUSH_UNTIL_DELIVERED_MS,
   stateList,
   kafkaBrokerStates
 }

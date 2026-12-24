@@ -44,7 +44,7 @@
     "test:coverage": "npx nyc --reporter=lcov --reporter=text-summary tapes -- 'test/unit/**/**.test.js'",
     "test:coverage-check": "npm run test:coverage && nyc check-coverage",
     "test:functional": "echo 'No functional tests defined'",
-    "test:integration": "echo 'No integration tests defined'",
+    "test:integration": "./test/scripts/test-integration.sh",
     "audit:fix": "npm audit fix",
     "audit:check": "npx audit-ci --config ./audit-ci.jsonc",
     "dep:check": "npx npm-check-updates -e 2",
@@ -65,9 +65,9 @@
     "@mojaloop/central-services-logger": "12.0.1",
     "@mojaloop/central-services-metrics": "12.8.10",
     "@mojaloop/license-scanner-tool": "1.1.3",
-    "@opentelemetry/auto-instrumentations-node": "0.83.1",
-    "@opentelemetry/sdk-node": "0.302.0",
-    "audit-ci": "7.1.0",
+    "@opentelemetry/auto-instrumentations-node": "0.85.0",
+    "@opentelemetry/sdk-node": "0.303.0",
+    "audit-ci": "8.1.0",
     "npm-check-updates": "23.1.1",
     "nyc": "18.0.0",
     "pre-commit": "2.0.0",
@@ -91,7 +91,7 @@
     "tap-out": {
       "trim": "0.0.3"
     },
-    "cross-spawn": "7.1.0"
+    "cross-spawn@7": "7.1.2"
   },
   "allowScripts": {
     "node-rdkafka@3.6.1": true,
