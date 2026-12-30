@@ -20,7 +20,7 @@
  optionally within square brackets <email>.
 
  * Mojaloop Foundation
- - Yevhen Kyriukha
+ - Yevhen Kyriukha <kirgene@gmail.com>
 
  --------------
  ******/

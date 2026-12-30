@@ -46,7 +46,7 @@ const Protocol = require('./protocol')
 const getConfig = require('./config')
 
 const { context, propagation, trace, SpanKind, SpanStatusCode } = require('@opentelemetry/api')
-const { SemConv } = require('../constants')
+const { SemConv, FLUSH_UNTIL_DELIVERED_MS } = require('../constants')
 const { trackConnectionHealth } = require('./shared')
 const { observeProduceAck, observeProduceError } = require('../lib/observability')
 
@@ -219,6 +219,7 @@ class Producer extends EventEmitter {
     this._status.runningInProduceMode = false
     this._status.runningInProduceBatchMode = false
     this._eventStatsConnectionHealthy = true
+    this._connection = null
 
     // setup default onReady emit handler
     super.on('ready', arg => {
@@ -279,49 +280,62 @@ class Producer extends EventEmitter {
    * @returns {Promise} - Returns a promise: resolved if successful, or rejection if connection failed
    */
   async connect () {
+    // NOTE: Kafka.Producer is the old way of creating a producer, we should use the new one
+    const KafkaProducer = this._config.options.sync ? Kafka.HighLevelProducer : Kafka.Producer
+    const connection = {
+      producer: new KafkaProducer(this._config.rdkafkaConf, this._config.topicConf),
+      connected: null,
+      stopped: null,
+      undelivered: 0
+    }
+    this._connection = connection
+    this._producer = connection.producer
+    const connected = this._connect(connection)
+    connection.connected = connected.catch(() => {})
+    return connected
+  }
+
+  async _connect (connection) {
     const { logger } = this._config
+    const { producer } = connection
     logger.silly('Producer::connect() - start')
     const result = await new Promise((resolve, reject) => {
-      if (this._config.options.sync) {
-        this._producer = new Kafka.HighLevelProducer(this._config.rdkafkaConf, this._config.topicConf)
-      } else {
-        // NOTE: this is the old way of creating a producer, we should use the new one
-        this._producer = new Kafka.Producer(this._config.rdkafkaConf, this._config.topicConf)
-      }
-
-      this._producer.on('event.log', log => {
+      producer.on('event.log', log => {
         logger.silly('Producer::onEventLog - ', log)
       })
 
-      this._producer.on('event.error', error => {
+      producer.on('event.error', error => {
         logger.error('Producer::onEventError - ', error)
         super.emit('error', error)
       })
 
-      this._producer.on('event.throttle', eventData => {
+      producer.on('event.throttle', eventData => {
         logger.warn('Producer::onEventThrottle - ', eventData)
         super.emit('event.throttle', eventData)
       })
 
       if (this._config.rdkafkaConf['statistics.interval.ms'] > 0) {
-        this._producer.on('event.stats', (eventData) => {
+        producer.on('event.stats', (eventData) => {
           logger.silly('Producer::onEventStats - ', eventData)
           this._eventStatsConnectionHealthy = trackConnectionHealth(eventData, logger)
           super.emit('event.stats', eventData)
         })
       }
 
-      this._producer.on('error', error => {
+      producer.on('error', error => {
         logger.error('Producer::onError - ', error)
         super.emit('error', error)
       })
 
-      this._config.rdkafkaConf.dr_cb && this._producer.on('delivery-report', (err, report) => {
+      this._config.rdkafkaConf.dr_cb && producer.on('delivery-report', (err, report) => {
         logger.debug('Producer::onDeliveryReport - ', report)
         if (err) {
           // In sync mode the HighLevelProducer also hands this error to the
           // per-message callback, where #produceMessageWithTrace counts it.
-          if (!this._config.options.sync) observeProduceError(report?.topic, errorCodeName(err))
+          if (!this._config.options.sync) {
+            observeProduceError(report?.topic, errorCodeName(err))
+            if (connection.stopped) connection.undelivered++
+          }
         } else if (report) {
           // report.timestamp is the produce-time stamp set in sendMessage, so
           // this is produce-to-ack measured on this host's clock.
@@ -330,18 +344,19 @@ class Producer extends EventEmitter {
         super.emit('delivery-report', err, report)
       })
 
-      this._producer.on('disconnected', (metrics) => {
+      producer.on('disconnected', (metrics) => {
         logger.warn('Producer::onDisconnected - ', metrics)
         super.emit('disconnected', metrics)
       })
 
-      this._producer.on('ready', (args) => {
+      producer.on('ready', (args) => {
         logger.debug(`Producer::onReady - Native producer ready v. ${Kafka.librdkafkaVersion}, e. ${Kafka.features.join(', ')}.`)
+        if (connection.stopped) return reject(new Error('Producer was disconnected while it was connecting'))
         // Passing non-integer (including "undefined") to setPollInterval() may cause unexpected behaviour, which is hard to trace.
         if (!Number.isInteger(this._config.options.pollIntervalMs)) {
           return reject(new Error('pollIntervalMs should be integer'))
         }
-        this._producer.setPollInterval(this._config.options.pollIntervalMs)
+        producer.setPollInterval(this._config.options.pollIntervalMs)
         const readyResponse = {
           ...args,
           ...this.version()
@@ -351,7 +366,7 @@ class Producer extends EventEmitter {
       })
 
       logger.silly('Producer Connecting..')
-      this._producer.connect(null, (error, metadata) => {
+      producer.connect(null, (error, metadata) => {
         if (error) {
           super.emit('error', error)
           logger.silly('Producer::connect() - end')
@@ -447,24 +462,35 @@ class Producer extends EventEmitter {
   /**
    * Disconnect producer
    *
-   * Disconnects producer from the Kafka broker
+   * Waits until every queued message is delivered, then disconnects from the Kafka broker.
+   * The callback gets an error if a message could not be delivered (known with
+   * rdkafkaConf.dr_cb enabled); a second call waits for the same stop.
    */
   disconnect (cb = () => {}) {
+    const connection = this._connection
+    if (!connection) return cb()
+    this._producer = null
+    connection.stopped ??= this._stop(connection)
+    connection.stopped.then(metrics => cb(null, metrics), cb)
+  }
+
+  async _stop (connection) {
+    const { producer } = connection
+    await connection.connected
+    clearInterval(this._monitorLagInterval)
+    this._monitorLagInterval = null
     if (this._consumer) {
-      this._consumer.disconnect(() => {
-        this._consumer = null
-      })
+      const lagConsumer = this._consumer
+      this._consumer = null
+      await new Promise(resolve => lagConsumer.disconnect(resolve))
     }
-    if (this._monitorLagInterval) {
-      clearInterval(this._monitorLagInterval)
-      this._monitorLagInterval = null
-    }
-    if (this._producer) {
-      this._producer.flush()
-      this._producer.disconnect(cb)
-      this._producer.removeAllListeners()
-      this._producer = null
-    }
+    if (!producer.isConnected()) return producer.removeAllListeners()
+    const flushErr = await new Promise(resolve => producer.flush(FLUSH_UNTIL_DELIVERED_MS, resolve))
+    const [disconnectErr, metrics] = await new Promise(resolve => producer.disconnect((...result) => resolve(result)))
+    producer.removeAllListeners()
+    if (flushErr || disconnectErr) throw flushErr || disconnectErr
+    if (connection.undelivered) throw new Error(`${connection.undelivered} queued messages could not be delivered`)
+    return metrics
   }
 
   /**

@@ -39,7 +39,9 @@ const { stateList } = require('../constants')
 const logger = require('../lib/logger').logger
 
 const listOfProducers = {}
+const connectingProducers = new Map() // topicName => Promise of a connected producer
 const producerHealth = {} // { [topicName]: { healthy: boolean, timer: NodeJS.Timeout|null } }
+let closed = false
 
 // Default health timer duration in milliseconds
 let producerHealthTimerMs = 10000
@@ -84,6 +86,25 @@ const updateProducerHealth = (topicName, isHealthy) => {
   }
 }
 
+const connectProducer = async (topicName, config) => {
+  logger.debug('Producer::start::topic=' + topicName)
+  const producer = new Producer(config)
+  logger.debug('Producer::connect::start')
+  await producer.connect()
+  logger.debug('Producer::connect::end')
+  listOfProducers[topicName] = producer
+  return producer
+}
+
+const openProducer = async (topicName, config) => {
+  if (listOfProducers[topicName]) return listOfProducers[topicName]
+  if (closed) throw ErrorHandler.Factory.createInternalServerFSPIOPError(`Producers are closed: nothing may be produced to ${topicName} after disconnect`)
+  if (!connectingProducers.has(topicName)) {
+    connectingProducers.set(topicName, connectProducer(topicName, config).finally(() => connectingProducers.delete(topicName)))
+  }
+  return connectingProducers.get(topicName)
+}
+
 /**
  * @function produceMessage
  *
@@ -98,17 +119,7 @@ const updateProducerHealth = (topicName, isHealthy) => {
  */
 const produceMessage = async (messageProtocol, topicConf, config) => {
   try {
-    let producer
-    if (listOfProducers[topicConf.topicName]) {
-      producer = listOfProducers[topicConf.topicName]
-    } else {
-      logger.debug('Producer::start::topic=' + topicConf.topicName)
-      producer = new Producer(config)
-      logger.debug('Producer::connect::start')
-      await producer.connect()
-      logger.debug('Producer::connect::end')
-      listOfProducers[topicConf.topicName] = producer
-    }
+    const producer = await openProducer(topicConf.topicName, config)
     logger.debug('Producer.sendMessage::messageProtocol: ', messageProtocol)
     await producer.sendMessage(messageProtocol, topicConf)
     logger.debug('Producer::end')
@@ -131,31 +142,28 @@ const produceMessage = async (messageProtocol, topicConf, config) => {
  * @returns null
  */
 const connectAll = async (configs) => {
+  closed = false
   for (const config of configs) {
     try {
-      let producer
       if (!listOfProducers[config.topicConfig.topicName]) {
-        logger.debug('Producer::start::topic=' + config.topicConfig.topicName)
-        producer = new Producer(config.kafkaConfig)
-        logger.debug('Producer::connect::start')
-        await producer.connect()
-        logger.debug('Producer::connect::end')
-        listOfProducers[config.topicConfig.topicName] = producer
+        await openProducer(config.topicConfig.topicName, config.kafkaConfig)
         updateProducerHealth(config.topicConfig.topicName, true)
       }
     } catch (err) {
-      logger.error(`Producer error has occurred for ${config.topicConf.topicName}`, err)
+      logger.error(`Producer error has occurred for ${config.topicConfig.topicName}`, err)
       updateProducerHealth(config.topicConfig.topicName, false)
+      throw err
     }
   }
 }
 
 const disconnectAndRemoveProducer = async (topicName) => {
-  const producer = await getProducer(topicName)
-  await new Promise((resolve) => {
-    producer.disconnect(resolve)
-  })
+  await connectingProducers.get(topicName)?.catch(() => {})
+  const producer = getProducer(topicName)
   delete listOfProducers[topicName]
+  await new Promise((resolve, reject) => {
+    producer.disconnect(err => err ? reject(err) : resolve())
+  })
   if (producerHealth[topicName]) {
     if (producerHealth[topicName].timer) {
       clearTimeout(producerHealth[topicName].timer)
@@ -182,18 +190,12 @@ const disconnect = async (topicName = null) => {
       throw ErrorHandler.Factory.reformatFSPIOPError(err)
     }
   } else if (topicName === null) {
-    let isError = false
+    closed = true
+    await Promise.allSettled(connectingProducers.values())
     const errorTopicList = []
-    let tpName
-    for (tpName in listOfProducers) {
-      try {
-        await disconnectAndRemoveProducer(tpName)
-      } catch (e) {
-        isError = true
-        errorTopicList.push({ topic: tpName, error: e.toString() })
-      }
-    }
-    if (isError) {
+    await Promise.all(Object.keys(listOfProducers).map(topic => disconnectAndRemoveProducer(topic)
+      .catch(e => errorTopicList.push({ topic, error: e.toString() }))))
+    if (errorTopicList.length) {
       throw ErrorHandler.Factory.createInternalServerFSPIOPError(`The following Producers could not be disconnected: ${stringify(errorTopicList)}`)
     }
   } else {
